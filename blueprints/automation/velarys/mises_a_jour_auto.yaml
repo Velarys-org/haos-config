@@ -17,7 +17,14 @@ blueprint:
 
 
     Le Supervisor n'est pas concerné (il se met à jour seul). Une mise à jour qui
-    échoue n'arrête pas les suivantes ; elle est signalée dans la notification.
+    échoue n'arrête pas les suivantes ; elle est signalée comme non installée dans la
+    notification.
+
+
+    **Contrôle du matin** (7 h par défaut) : un message liste les mises à jour qui
+    étaient disponibles avant le passage et ne sont toujours pas installées, quelle
+    qu'en soit la cause (échec, passage interrompu, Home Assistant éteint). Rien n'est
+    envoyé quand tout est à jour.
 
 
     Pour le redémarrage du Marketplace, créer d'abord une entrée **Interrupteur**
@@ -25,7 +32,7 @@ blueprint:
     dans les réglages avancés.
 
 
-    Version 1.0.0 (2026-12-17), tirée des automatisations « MAJ auto » de l'instance de référence.
+    Version 1.1.0 (2026-12-17), tirée des automatisations « MAJ auto » de l'instance de référence.
   domain: automation
   source_url: https://github.com/Velarys-org/haos-config/blob/main/blueprints/automation/velarys/mises_a_jour_auto.yaml
   homeassistant:
@@ -39,6 +46,14 @@ blueprint:
           name: Heure de passage
           description: Chaque jour à cette heure.
           default: "03:00:00"
+          selector:
+            time: {}
+        heure_controle:
+          name: Heure du contrôle
+          description: >-
+            Signale ce qui n'est toujours pas installé après le passage. Doit être
+            plus tard que l'heure de passage, le même jour.
+          default: "07:00:00"
           selector:
             time: {}
     perimetre:
@@ -153,12 +168,16 @@ triggers:
   - trigger: homeassistant
     event: start
     id: demarrage
+  - trigger: time
+    at: !input heure_controle
+    id: controle
 
 variables:
   notifier: !input notifier
   titre: !input titre
   indicateur: !input indicateur_redemarrage
   sauvegarde: !input sauvegarde
+  heure_passage: !input heure
   sauter_point_zero: !input sauter_point_zero
   entites_exclues: !input entites_exclues
   integrations_exclues: !input integrations_exclues
@@ -175,7 +194,7 @@ variables:
 conditions:
   - condition: template
     value_template: >-
-      {{ trigger.id == 'maj'
+      {{ trigger.id in ['maj', 'controle']
          or (indicateur != ''
              and (trigger.id == 'demarrage'
                   or (trigger.event.data.domain in ['marketplace', 'hacs']
@@ -195,6 +214,42 @@ actions:
           - action: input_boolean.turn_off
             target:
               entity_id: "{{ indicateur }}"
+      # Contrôle : ce qui était disponible avant le passage et ne l'est toujours pas.
+      - conditions: "{{ trigger.id == 'controle' }}"
+        sequence:
+          - variables:
+              en_attente: >-
+                {% set debut = today_at(heure_passage) %}
+                {# Un redémarrage remet last_changed à l'heure du démarrage : une mise à
+                   jour visible dès le démarrage compte comme déjà là avant le passage. #}
+                {% set demarrage = states | map(attribute='last_changed') | min %}
+                {% set ns = namespace(l = []) %}
+                {% for s in states.update
+                   if s.state == 'on'
+                   and s.entity_id not in exclues
+                   and s.entity_id != supervisor
+                   and (s.attributes.supported_features | int(0)) | bitwise_and(1) > 0
+                   and (s.last_changed < debut
+                        or (demarrage > debut and s.last_changed < demarrage + timedelta(minutes = 15)))
+                   and not (s.entity_id == core and sauter_point_zero
+                            and (s.attributes.latest_version | string).split('.')[-1] == '0') %}
+                  {% set ns.l = ns.l + [s.entity_id] %}
+                {% endfor %}
+                {{ ns.l }}
+          - if: "{{ en_attente | count > 0 and notifier | count > 0 }}"
+            then:
+              - action: notify.send_message
+                continue_on_error: true
+                target:
+                  entity_id: "{{ notifier }}"
+                data:
+                  title: "{{ titre }}"
+                  message: >-
+                    ⚠ Toujours pas installé après le passage de {{ heure_passage[:5] }} :
+                    {% for e in en_attente -%}
+                      {{ state_attr(e, 'friendly_name') }} ({{ state_attr(e, 'installed_version') }} → {{ state_attr(e, 'latest_version') }}){{ ', ' if not loop.last else '.' }}
+                    {%- endfor %}
+                    Détail dans Paramètres > Système > Journaux.
     default:
       # 1. Marketplace et appareils : tout ce qui n'est pas une app.
       - variables:
@@ -229,9 +284,12 @@ actions:
                 data:
                   title: "{{ titre }}"
                   message: >-
-                    Marketplace et appareils : {{ lot | map('state_attr', 'friendly_name') | join(', ') }}.
-                    {%- set reste = lot | select('is_state', 'on') | list %}
-                    {%- if reste | count > 0 %} Toujours en attente : {{ reste | map('state_attr', 'friendly_name') | join(', ') }}.{% endif %}
+                    {% set ok = lot | reject('is_state', 'on') | list %}
+                    {% set ko = lot | select('is_state', 'on') | list %}
+                    {% set ns = namespace(l = []) %}
+                    {% if ok | count > 0 %}{% set ns.l = ns.l + ['Marketplace et appareils installés : ' ~ (ok | map('state_attr', 'friendly_name') | join(', ')) ~ '.'] %}{% endif %}
+                    {% if ko | count > 0 %}{% set ns.l = ns.l + ['⚠ Marketplace et appareils non installés : ' ~ (ko | map('state_attr', 'friendly_name') | join(', ')) ~ '. Détail dans Paramètres > Système > Journaux.'] %}{% endif %}
+                    {{ ns.l | join('\n') }}
       - variables:
           nb_marketplace: "{{ lot | count }}"
 
@@ -270,9 +328,12 @@ actions:
                 data:
                   title: "{{ titre }}"
                   message: >-
-                    Apps : {{ lot | map('state_attr', 'friendly_name') | join(', ') }}.
-                    {%- set reste = lot | select('is_state', 'on') | list %}
-                    {%- if reste | count > 0 %} Toujours en attente : {{ reste | map('state_attr', 'friendly_name') | join(', ') }}.{% endif %}
+                    {% set ok = lot | reject('is_state', 'on') | list %}
+                    {% set ko = lot | select('is_state', 'on') | list %}
+                    {% set ns = namespace(l = []) %}
+                    {% if ok | count > 0 %}{% set ns.l = ns.l + ['Apps installés : ' ~ (ok | map('state_attr', 'friendly_name') | join(', ')) ~ '.'] %}{% endif %}
+                    {% if ko | count > 0 %}{% set ns.l = ns.l + ['⚠ Apps non installés : ' ~ (ko | map('state_attr', 'friendly_name') | join(', ')) ~ '. Détail dans Paramètres > Système > Journaux.'] %}{% endif %}
+                    {{ ns.l | join('\n') }}
       - variables:
           nb_apps: "{{ lot | count }}"
           faire_os: "{{ is_state(os, 'on') and os not in exclues }}"
@@ -326,10 +387,23 @@ actions:
                       message: >-
                         Installation de l'OS {{ state_attr(os, 'latest_version') }}, redémarrage du système.
               - action: update.install
+                continue_on_error: true
                 target:
                   entity_id: "{{ os }}"
                 data:
                   backup: "{{ sauvegarde }}"
+              # Si l'installation réussit, la machine ou HA redémarre avant d'arriver ici.
+              - if: "{{ is_state(os, 'on') and notifier | count > 0 }}"
+                then:
+                  - action: notify.send_message
+                    continue_on_error: true
+                    target:
+                      entity_id: "{{ notifier }}"
+                    data:
+                      title: "{{ titre }}"
+                      message: >-
+                        ⚠ Échec de l'installation de l'OS {{ state_attr(os, 'latest_version') }}.
+                        Détail dans Paramètres > Système > Journaux.
 
           - if: "{{ faire_core }}"
             then:
@@ -346,10 +420,23 @@ actions:
                         ({{ nb_marketplace }} mise(s) à jour Marketplace et appareils, {{ nb_apps }} app(s) avant lui),
                         Home Assistant va redémarrer.
               - action: update.install
+                continue_on_error: true
                 target:
                   entity_id: "{{ core }}"
                 data:
                   backup: "{{ sauvegarde }}"
+              # Si l'installation réussit, la machine ou HA redémarre avant d'arriver ici.
+              - if: "{{ is_state(core, 'on') and notifier | count > 0 }}"
+                then:
+                  - action: notify.send_message
+                    continue_on_error: true
+                    target:
+                      entity_id: "{{ notifier }}"
+                    data:
+                      title: "{{ titre }}"
+                      message: >-
+                        ⚠ Échec de l'installation du Core {{ state_attr(core, 'latest_version') }}.
+                        Détail dans Paramètres > Système > Journaux.
             else:
               - if: "{{ redemarrer }}"
                 then:

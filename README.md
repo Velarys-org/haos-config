@@ -15,7 +15,9 @@ Un blueprint porte la logique ; les réglages (heures, exclusions, destinataires
 2. apps, avec une sauvegarde avant chacune ;
 3. OS puis Core, quand plus aucune automatisation ni aucun script ne tourne. Les versions `.0` du Core sont sautées. Si le Marketplace demande un redémarrage et que le Core n'a pas bougé, Home Assistant redémarre.
 
-Réglages : heure, mises à jour et intégrations exclues (par exemple `zha`), sauvegarde, destinataires `notify.*`, et un interrupteur (`input_boolean`) « redémarrage requis » à créer avant pour le redémarrage du Marketplace.
+Les notifications séparent ce qui est installé de ce qui ne l'est pas. Un **contrôle du matin** (7 h par défaut) liste ce qui était disponible avant le passage et n'est toujours pas installé, quelle qu'en soit la cause (échec, passage interrompu, Home Assistant éteint).
+
+Réglages : heure du passage et du contrôle, mises à jour et intégrations exclues (par exemple `zha`), sauvegarde, destinataires `notify.*`, et un interrupteur (`input_boolean`) « redémarrage requis » à créer avant pour le redémarrage du Marketplace.
 
 Home Assistant 2024.10 ou plus récent. Testé sur Home Assistant OS avec HA 2026.12.
 
