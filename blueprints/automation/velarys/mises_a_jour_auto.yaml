@@ -1,0 +1,367 @@
+blueprint:
+  name: Velarys - Mises à jour automatiques
+  author: Velarys
+  description: >-
+    Installe chaque nuit les mises à jour disponibles, dans cet ordre :
+
+
+    1. **Marketplace et appareils** : intégrations et cartes du Marketplace (HACS),
+    firmwares d'appareils (ZHA, ESPHome...), tout ce qui n'est pas une app ;
+
+    2. **Apps** (add-ons), avec une sauvegarde avant chaque mise à jour ;
+
+    3. **OS puis Core**, seulement quand plus aucune automatisation ni aucun script ne tourne.
+    Les versions `.0` du Core sont sautées (on attend le premier correctif).
+    Si le Core n'a pas bougé mais qu'une intégration du Marketplace demande un
+    redémarrage, Home Assistant redémarre.
+
+
+    Le Supervisor n'est pas concerné (il se met à jour seul). Une mise à jour qui
+    échoue n'arrête pas les suivantes ; elle est signalée dans la notification.
+
+
+    Pour le redémarrage du Marketplace, créer d'abord une entrée **Interrupteur**
+    (input_boolean), par exemple « Redémarrage requis (Marketplace) », et la choisir
+    dans les réglages avancés.
+
+
+    Version 1.0.0 (2026-12-17), tirée des automatisations « MAJ auto » de l'instance de référence.
+  domain: automation
+  source_url: https://github.com/Velarys-org/haos-config/blob/main/blueprints/automation/velarys/mises_a_jour_auto.yaml
+  homeassistant:
+    min_version: "2024.10.0"
+  input:
+    planification:
+      name: Planification
+      icon: mdi:clock-outline
+      input:
+        heure:
+          name: Heure de passage
+          description: Chaque jour à cette heure.
+          default: "03:00:00"
+          selector:
+            time: {}
+    perimetre:
+      name: Périmètre
+      icon: mdi:package-variant-closed-check
+      input:
+        entites_exclues:
+          name: Mises à jour exclues
+          description: >-
+            Entités update.* à ne jamais installer automatiquement (elles restent
+            visibles dans Paramètres). Exemple : l'OS, si on préfère le faire à la main.
+          default: []
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: update
+        integrations_exclues:
+          name: Intégrations exclues
+          description: >-
+            Aucune mise à jour de ces intégrations n'est installée. Exemple : `zha`
+            pour ne jamais flasher les appareils Zigbee la nuit.
+          default: []
+          selector:
+            select:
+              multiple: true
+              custom_value: true
+              options:
+                - zha
+                - esphome
+                - mqtt
+                - shelly
+                - synology_dsm
+                - unifi
+                - homeassistant_sky_connect
+                - raspberry_pi
+                - marketplace
+                - hacs
+        sauvegarde:
+          name: Sauvegarde avant les apps, l'OS et le Core
+          default: true
+          selector:
+            boolean: {}
+        sauter_point_zero:
+          name: Sauter les versions .0 du Core
+          description: >-
+            Le Core n'est installé qu'à partir du premier correctif
+            (2026.12.1, pas 2026.12.0).
+          default: true
+          selector:
+            boolean: {}
+    notifications:
+      name: Notifications
+      icon: mdi:message-badge-outline
+      input:
+        notifier:
+          name: Destinataires
+          description: >-
+            Entités notify.* (bot Telegram, application mobile...). Vide : aucune
+            notification.
+          default: []
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: notify
+        titre:
+          name: Titre des messages
+          default: Mises à jour Home Assistant
+          selector:
+            text: {}
+    avance:
+      name: Avancé
+      icon: mdi:cog-outline
+      collapsed: true
+      input:
+        indicateur_redemarrage:
+          name: Indicateur « redémarrage requis »
+          description: >-
+            Interrupteur (input_boolean) allumé quand le Marketplace demande un
+            redémarrage, éteint au démarrage de HA. Vide : pas de redémarrage
+            hors mise à jour du Core.
+          default: ""
+          selector:
+            entity:
+              filter:
+                - domain: input_boolean
+        attente_max:
+          name: Attente maximale avant l'OS et le Core
+          description: >-
+            Temps laissé aux automatisations et scripts en cours pour finir. Au-delà,
+            l'OS et le Core sont remis au lendemain.
+          default:
+            hours: 0
+            minutes: 30
+            seconds: 0
+          selector:
+            duration: {}
+
+mode: parallel
+max: 10
+
+triggers:
+  - trigger: time
+    at: !input heure
+    id: maj
+  - trigger: event
+    event_type: repairs_issue_registry_updated
+    event_data:
+      action: create
+    id: requis
+  - trigger: homeassistant
+    event: start
+    id: demarrage
+
+variables:
+  notifier: !input notifier
+  titre: !input titre
+  indicateur: !input indicateur_redemarrage
+  sauvegarde: !input sauvegarde
+  sauter_point_zero: !input sauter_point_zero
+  entites_exclues: !input entites_exclues
+  integrations_exclues: !input integrations_exclues
+  core: update.home_assistant_core_update
+  os: update.home_assistant_operating_system_update
+  supervisor: update.home_assistant_supervisor_update
+  exclues: >-
+    {% set ns = namespace(l = entites_exclues | list) %}
+    {% for i in integrations_exclues %}
+      {% set ns.l = ns.l + integration_entities(i) %}
+    {% endfor %}
+    {{ ns.l }}
+
+conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.id == 'maj'
+         or (indicateur != ''
+             and (trigger.id == 'demarrage'
+                  or (trigger.event.data.domain in ['marketplace', 'hacs']
+                      and trigger.event.data.issue_id is match('restart_required')))) }}
+
+actions:
+  - choose:
+      # Le Marketplace demande un redémarrage : on le note pour la fin du passage.
+      - conditions: "{{ trigger.id == 'requis' }}"
+        sequence:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: "{{ indicateur }}"
+      # Home Assistant vient de démarrer : plus de redémarrage en attente.
+      - conditions: "{{ trigger.id == 'demarrage' }}"
+        sequence:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: "{{ indicateur }}"
+    default:
+      # 1. Marketplace et appareils : tout ce qui n'est pas une app.
+      - variables:
+          lot: >-
+            {% set apps = integration_entities('hassio') %}
+            {% set ns = namespace(l = []) %}
+            {% for s in states.update
+               if s.state == 'on'
+               and s.entity_id not in apps
+               and s.entity_id not in exclues
+               and s.entity_id not in [core, os, supervisor]
+               and (s.attributes.supported_features | int(0)) | bitwise_and(1) > 0
+               and not (s.attributes.in_progress | default(false)) %}
+              {% set ns.l = ns.l + [s.entity_id] %}
+            {% endfor %}
+            {{ ns.l }}
+      - if: "{{ lot | count > 0 }}"
+        then:
+          - repeat:
+              for_each: "{{ lot }}"
+              sequence:
+                - action: update.install
+                  target:
+                    entity_id: "{{ repeat.item }}"
+                  continue_on_error: true
+          - if: "{{ notifier | count > 0 }}"
+            then:
+              - action: notify.send_message
+                continue_on_error: true
+                target:
+                  entity_id: "{{ notifier }}"
+                data:
+                  title: "{{ titre }}"
+                  message: >-
+                    Marketplace et appareils : {{ lot | map('state_attr', 'friendly_name') | join(', ') }}.
+                    {%- set reste = lot | select('is_state', 'on') | list %}
+                    {%- if reste | count > 0 %} Toujours en attente : {{ reste | map('state_attr', 'friendly_name') | join(', ') }}.{% endif %}
+      - variables:
+          nb_marketplace: "{{ lot | count }}"
+
+      # 2. Apps (add-ons), sauvegarde avant chacune.
+      - variables:
+          lot: >-
+            {% set apps = integration_entities('hassio') %}
+            {% set ns = namespace(l = []) %}
+            {% for s in states.update
+               if s.state == 'on'
+               and s.entity_id in apps
+               and s.entity_id not in exclues
+               and s.entity_id not in [core, os, supervisor]
+               and (s.attributes.supported_features | int(0)) | bitwise_and(1) > 0
+               and not (s.attributes.in_progress | default(false)) %}
+              {% set ns.l = ns.l + [s.entity_id] %}
+            {% endfor %}
+            {{ ns.l }}
+      - if: "{{ lot | count > 0 }}"
+        then:
+          - repeat:
+              for_each: "{{ lot }}"
+              sequence:
+                - action: update.install
+                  target:
+                    entity_id: "{{ repeat.item }}"
+                  data:
+                    backup: "{{ sauvegarde }}"
+                  continue_on_error: true
+          - if: "{{ notifier | count > 0 }}"
+            then:
+              - action: notify.send_message
+                continue_on_error: true
+                target:
+                  entity_id: "{{ notifier }}"
+                data:
+                  title: "{{ titre }}"
+                  message: >-
+                    Apps : {{ lot | map('state_attr', 'friendly_name') | join(', ') }}.
+                    {%- set reste = lot | select('is_state', 'on') | list %}
+                    {%- if reste | count > 0 %} Toujours en attente : {{ reste | map('state_attr', 'friendly_name') | join(', ') }}.{% endif %}
+      - variables:
+          nb_apps: "{{ lot | count }}"
+          faire_os: "{{ is_state(os, 'on') and os not in exclues }}"
+          faire_core: >-
+            {{ is_state(core, 'on') and core not in exclues
+               and (not sauter_point_zero
+                    or (state_attr(core, 'latest_version') | string).split('.')[-1] != '0') }}
+          redemarrer: "{{ indicateur != '' and is_state(indicateur, 'on') }}"
+
+      # 3. OS et Core : rien ne doit tourner (hors cette automatisation).
+      - if: "{{ faire_os or faire_core or redemarrer }}"
+        then:
+          - wait_template: >-
+              {{ (states.automation | list + states.script | list)
+                 | rejectattr('entity_id', 'eq', this.entity_id)
+                 | selectattr('attributes.current', 'defined')
+                 | selectattr('attributes.current', 'gt', 0)
+                 | list | count == 0 }}
+            timeout: !input attente_max
+            continue_on_timeout: true
+          - if: "{{ not wait.completed }}"
+            then:
+              - if: "{{ notifier | count > 0 }}"
+                then:
+                  - action: notify.send_message
+                    continue_on_error: true
+                    target:
+                      entity_id: "{{ notifier }}"
+                    data:
+                      title: "{{ titre }}"
+                      message: >-
+                        OS et Core remis à demain : des automatisations ou scripts tournaient encore
+                        ({{ (states.automation | list + states.script | list)
+                            | rejectattr('entity_id', 'eq', this.entity_id)
+                            | selectattr('attributes.current', 'defined')
+                            | selectattr('attributes.current', 'gt', 0)
+                            | map(attribute='name') | join(', ') }}).
+              - stop: Bloqué par des automatisations en cours
+
+          # L'OS redémarre la machine : le Core sera fait au passage suivant.
+          - if: "{{ faire_os }}"
+            then:
+              - if: "{{ notifier | count > 0 }}"
+                then:
+                  - action: notify.send_message
+                    continue_on_error: true
+                    target:
+                      entity_id: "{{ notifier }}"
+                    data:
+                      title: "{{ titre }}"
+                      message: >-
+                        Installation de l'OS {{ state_attr(os, 'latest_version') }}, redémarrage du système.
+              - action: update.install
+                target:
+                  entity_id: "{{ os }}"
+                data:
+                  backup: "{{ sauvegarde }}"
+
+          - if: "{{ faire_core }}"
+            then:
+              - if: "{{ notifier | count > 0 }}"
+                then:
+                  - action: notify.send_message
+                    continue_on_error: true
+                    target:
+                      entity_id: "{{ notifier }}"
+                    data:
+                      title: "{{ titre }}"
+                      message: >-
+                        Installation du Core {{ state_attr(core, 'latest_version') }}
+                        ({{ nb_marketplace }} mise(s) à jour Marketplace et appareils, {{ nb_apps }} app(s) avant lui),
+                        Home Assistant va redémarrer.
+              - action: update.install
+                target:
+                  entity_id: "{{ core }}"
+                data:
+                  backup: "{{ sauvegarde }}"
+            else:
+              - if: "{{ redemarrer }}"
+                then:
+                  - if: "{{ notifier | count > 0 }}"
+                    then:
+                      - action: notify.send_message
+                        continue_on_error: true
+                        target:
+                          entity_id: "{{ notifier }}"
+                        data:
+                          title: "{{ titre }}"
+                          message: >-
+                            Pas de mise à jour du Core, mais le Marketplace demande un redémarrage.
+                            Redémarrage de Home Assistant.
+                  - action: homeassistant.restart
