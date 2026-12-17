@@ -1,0 +1,263 @@
+blueprint:
+  name: Velarys - Piles faibles
+  author: Velarys
+  description: >-
+    Surveille toutes les piles de la maison, sans rien déclarer appareil par appareil :
+    chaque capteur de batterie (classe `battery`, en pourcentage ou en simple signal
+    « pile faible ») est pris en compte, y compris ceux ajoutés plus tard.
+
+
+    Chaque jour à l'heure choisie :
+
+    - **piles critiques** (sous le seuil critique) : signalées tous les jours, jusqu'au
+    changement de pile ;
+
+    - **piles faibles** et **capteurs injoignables** : regroupés dans un récapitulatif,
+    seulement les jours choisis (le lundi par défaut), pour prévoir les piles sans
+    recevoir un rappel par jour.
+
+
+    Un capteur à pile injoignable depuis longtemps a souvent une pile morte : un
+    détecteur de fuite ou d'ouverture muet ne prévient plus de rien.
+
+
+    Un seul message par passage, rien quand tout va bien. La notification persistante
+    (dans la barre latérale de Home Assistant) est remplacée à chaque passage et
+    disparaît quand plus rien n'est à signaler.
+
+
+    Version 1.0.0 (2026-12-17), tirée de l'automatisation « Low Battery Alert » de
+    l'instance de référence.
+  domain: automation
+  source_url: https://github.com/Velarys-org/haos-config/blob/main/blueprints/automation/velarys/piles_faibles.yaml
+  homeassistant:
+    min_version: "2024.10.0"
+  input:
+    planification:
+      name: Planification
+      icon: mdi:clock-outline
+      input:
+        heure:
+          name: Heure de passage
+          description: Chaque jour à cette heure.
+          default: "09:00:00"
+          selector:
+            time: {}
+        jours_recap:
+          name: Jours du récapitulatif
+          description: >-
+            Jours où les piles faibles et les capteurs injoignables sont signalés.
+            Les piles critiques le sont tous les jours.
+          default: [mon]
+          selector:
+            select:
+              multiple: true
+              options:
+                - label: Lundi
+                  value: mon
+                - label: Mardi
+                  value: tue
+                - label: Mercredi
+                  value: wed
+                - label: Jeudi
+                  value: thu
+                - label: Vendredi
+                  value: fri
+                - label: Samedi
+                  value: sat
+                - label: Dimanche
+                  value: sun
+    seuils:
+      name: Seuils
+      icon: mdi:battery-alert-variant-outline
+      input:
+        seuil_faible:
+          name: Seuil « pile faible »
+          default: 30
+          selector:
+            number:
+              min: 5
+              max: 80
+              step: 5
+              unit_of_measurement: "%"
+        seuil_critique:
+          name: Seuil « pile critique »
+          default: 10
+          selector:
+            number:
+              min: 1
+              max: 50
+              step: 1
+              unit_of_measurement: "%"
+        signaler_injoignables:
+          name: Signaler les capteurs à pile injoignables
+          default: true
+          selector:
+            boolean: {}
+        delai_injoignable:
+          name: Injoignable depuis au moins
+          default: 24
+          selector:
+            number:
+              min: 1
+              max: 168
+              step: 1
+              unit_of_measurement: h
+    perimetre:
+      name: Périmètre
+      icon: mdi:filter-outline
+      input:
+        integrations_exclues:
+          name: Intégrations exclues
+          description: >-
+            Batteries à ignorer, par intégration. Par défaut `mobile_app` : les
+            téléphones et tablettes se rechargent seuls.
+          default: [mobile_app]
+          selector:
+            select:
+              multiple: true
+              custom_value: true
+              options:
+                - mobile_app
+                - ibeacon
+                - private_ble_device
+                - zha
+                - mqtt
+                - esphome
+        entites_exclues:
+          name: Capteurs exclus
+          default: []
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: sensor
+                  device_class: battery
+                - domain: binary_sensor
+                  device_class: battery
+    notification:
+      name: Notification
+      icon: mdi:bell-outline
+      input:
+        destinataires:
+          name: Destinataires
+          description: Entités notify.* (bot Telegram, application mobile...).
+          default: []
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: notify
+        notification_persistante:
+          name: Notification persistante dans Home Assistant
+          default: true
+          selector:
+            boolean: {}
+        titre:
+          name: Titre des messages
+          default: Piles
+          selector:
+            text: {}
+
+mode: single
+max_exceeded: silent
+
+triggers:
+  - trigger: time
+    at: !input heure
+
+variables:
+  jours_recap: !input jours_recap
+  seuil_faible: !input seuil_faible
+  seuil_critique: !input seuil_critique
+  signaler_injoignables: !input signaler_injoignables
+  delai_injoignable: !input delai_injoignable
+  integrations_exclues: !input integrations_exclues
+  entites_exclues: !input entites_exclues
+  notifier: !input destinataires
+  persistante: !input notification_persistante
+  titre: !input titre
+
+actions:
+  - variables:
+      jour_recap: "{{ ['mon','tue','wed','thu','fri','sat','sun'][now().weekday()] in jours_recap }}"
+      exclues: >-
+        {% set ns = namespace(l = entites_exclues | list) %}
+        {% for i in integrations_exclues %}{% set ns.l = ns.l + integration_entities(i) %}{% endfor %}
+        {{ ns.l }}
+      releve: >-
+        {% set ns = namespace(critique = [], faible = [], injoignable = []) %}
+        {% for s in (states.sensor | list) + (states.binary_sensor | list)
+           if s.attributes.device_class == 'battery' and s.entity_id not in exclues %}
+          {% set nom = device_attr(s.entity_id, 'name_by_user') or device_attr(s.entity_id, 'name') or s.name %}
+          {% set piece = area_name(s.entity_id) %}
+          {% set libelle = nom ~ (' (' ~ piece ~ ')' if piece else '') %}
+          {% if s.state == 'unavailable' %}
+            {% if s.last_changed < now() - timedelta(hours = delai_injoignable | int) %}
+              {% set ns.injoignable = ns.injoignable + [libelle] %}
+            {% endif %}
+          {% elif s.domain == 'binary_sensor' %}
+            {% if s.state == 'on' %}{% set ns.faible = ns.faible + [libelle ~ ' : pile faible'] %}{% endif %}
+          {% elif s.state | is_number %}
+            {% set v = s.state | float %}
+            {% if v < seuil_critique | float %}
+              {% set ns.critique = ns.critique + [libelle ~ ' : ' ~ (v | round(0) | int) ~ ' %'] %}
+            {% elif v < seuil_faible | float %}
+              {% set ns.faible = ns.faible + [libelle ~ ' : ' ~ (v | round(0) | int) ~ ' %'] %}
+            {% endif %}
+          {% endif %}
+        {% endfor %}
+        {{ {'critique': ns.critique | unique | sort | list,
+            'faible': ns.faible | unique | sort | list,
+            'injoignable': ns.injoignable | unique | sort | list} }}
+      message: >-
+        {% set ns = namespace(l = []) %}
+        {% if releve.critique | count > 0 %}
+          {% set ns.l = ns.l + ['À changer maintenant (sous ' ~ (seuil_critique | int) ~ ' %) :'] %}
+          {% for x in releve.critique %}{% set ns.l = ns.l + ['- ' ~ x] %}{% endfor %}
+        {% endif %}
+        {% if jour_recap and releve.faible | count > 0 %}
+          {% if ns.l | count > 0 %}{% set ns.l = ns.l + [''] %}{% endif %}
+          {% set ns.l = ns.l + ['À prévoir (sous ' ~ (seuil_faible | int) ~ ' %) :'] %}
+          {% for x in releve.faible %}{% set ns.l = ns.l + ['- ' ~ x] %}{% endfor %}
+        {% endif %}
+        {% if jour_recap and signaler_injoignables and releve.injoignable | count > 0 %}
+          {% if ns.l | count > 0 %}{% set ns.l = ns.l + [''] %}{% endif %}
+          {% set ns.l = ns.l + ['Injoignables depuis plus de ' ~ (delai_injoignable | int) ~ ' h (pile morte ?) :'] %}
+          {% for x in releve.injoignable %}{% set ns.l = ns.l + ['- ' ~ x] %}{% endfor %}
+        {% endif %}
+        {{ ns.l | join('\n') }}
+  - if:
+      - condition: template
+        value_template: "{{ message | length > 0 }}"
+    then:
+      - repeat:
+          for_each: "{{ notifier }}"
+          sequence:
+            - action: notify.send_message
+              continue_on_error: true
+              target:
+                entity_id: "{{ repeat.item }}"
+              data:
+                title: "{{ titre }}"
+                message: "{{ message }}"
+      - if:
+          - condition: template
+            value_template: "{{ persistante }}"
+        then:
+          - action: persistent_notification.create
+            data:
+              notification_id: velarys_piles_faibles
+              title: "{{ titre }}"
+              message: "{{ message }}"
+    else:
+      - if:
+          - condition: template
+            value_template: >-
+              {{ persistante
+                 and releve.critique | count == 0 and releve.faible | count == 0
+                 and (not signaler_injoignables or releve.injoignable | count == 0) }}
+        then:
+          - action: persistent_notification.dismiss
+            data:
+              notification_id: velarys_piles_faibles

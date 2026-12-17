@@ -1,0 +1,200 @@
+blueprint:
+  name: Velarys - Nouvel appareil détecté
+  author: Velarys
+  description: >-
+    Prévient dès qu'un nouvel appareil apparaît dans Home Assistant : par défaut, tout
+    nouveau traceur (`device_tracker`), c'est-à-dire un téléphone, un ordinateur ou un
+    objet connecté qui rejoint le réseau ou passe à portée en Bluetooth.
+
+
+    Utile pour repérer un appareil inconnu sur le Wi-Fi de la maison ou du bureau.
+    Il faut une intégration qui découvre les appareils : **Nmap Tracker** (scan du
+    réseau), celle de la box ou du routeur (UniFi, Fritz!Box...), ou **iBeacon** pour
+    le Bluetooth, avec l'ajout automatique des nouveaux appareils activé.
+
+
+    Le message dit d'où vient l'appareil (réseau, Bluetooth...) et, quand
+    l'intégration les donne, son adresse IP, son adresse MAC et son nom d'hôte.
+
+
+    En option, l'entité est activée si l'intégration l'a créée désactivée (cas de Nmap
+    Tracker) : cela demande l'intégration **Spook**. Sans elle, le message part quand
+    même et l'activation échoue (visible dans la trace).
+
+
+    Version 1.0.0 (2026-12-17), tirée de l'automatisation « New Device Detected » de
+    l'instance de référence.
+  domain: automation
+  source_url: https://github.com/Velarys-org/haos-config/blob/main/blueprints/automation/velarys/nouvel_appareil.yaml
+  homeassistant:
+    min_version: "2024.10.0"
+  input:
+    perimetre:
+      name: Périmètre
+      icon: mdi:filter-outline
+      input:
+        domaines:
+          name: Types d'entités surveillés
+          default: [device_tracker]
+          selector:
+            select:
+              multiple: true
+              custom_value: true
+              options:
+                - label: Traceurs (réseau, Bluetooth)
+                  value: device_tracker
+                - label: Capteurs
+                  value: sensor
+                - label: Capteurs binaires
+                  value: binary_sensor
+                - label: Éclairages
+                  value: light
+                - label: Interrupteurs et prises
+                  value: switch
+                - label: Caméras
+                  value: camera
+        integrations_ignorees:
+          name: Intégrations ignorées
+          description: >-
+            Exemple : `mobile_app`, pour ne pas être prévenu quand un membre de la
+            famille installe l'application.
+          default: []
+          selector:
+            select:
+              multiple: true
+              custom_value: true
+              options:
+                - mobile_app
+                - nmap_tracker
+                - ibeacon
+                - private_ble_device
+                - bluetooth_le_tracker
+                - unifi
+                - fritz
+    notification:
+      name: Notification
+      icon: mdi:bell-outline
+      input:
+        destinataires:
+          name: Destinataires
+          description: Entités notify.* (bot Telegram, application mobile...).
+          default: []
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: notify
+        notification_persistante:
+          name: Notification persistante dans Home Assistant
+          default: false
+          selector:
+            boolean: {}
+        titre:
+          name: Titre des messages
+          default: Nouvel appareil
+          selector:
+            text: {}
+    avance:
+      name: Avancé
+      icon: mdi:cog-outline
+      collapsed: true
+      input:
+        activer_entite:
+          name: Activer l'entité si elle est désactivée
+          description: >-
+            Nmap Tracker crée les nouveaux appareils désactivés : sans les activer, on ne
+            suit pas leur présence. Demande l'intégration Spook
+            (action `homeassistant.enable_entity`).
+          default: false
+          selector:
+            boolean: {}
+
+mode: queued
+max: 20
+
+triggers:
+  - trigger: event
+    event_type: entity_registry_updated
+    event_data:
+      action: create
+
+variables:
+  domaines: !input domaines
+  integrations_ignorees: !input integrations_ignorees
+  notifier: !input destinataires
+  persistante: !input notification_persistante
+  titre: !input titre
+  activer_entite: !input activer_entite
+  entite: "{{ trigger.event.data.entity_id }}"
+
+conditions:
+  - condition: template
+    value_template: "{{ entite.split('.')[0] in domaines }}"
+  - condition: template
+    value_template: >-
+      {% set ns = namespace(ignoree = false) %}
+      {% for i in integrations_ignorees if entite in integration_entities(i) %}{% set ns.ignoree = true %}{% endfor %}
+      {{ not ns.ignoree }}
+
+actions:
+  - variables:
+      source: >-
+        {% set connues = [
+             ['nmap_tracker', 'réseau, scan Nmap'],
+             ['unifi', 'réseau UniFi'],
+             ['fritz', 'réseau Fritz!Box'],
+             ['ibeacon', 'Bluetooth, iBeacon'],
+             ['private_ble_device', 'Bluetooth'],
+             ['bluetooth_le_tracker', 'Bluetooth'],
+             ['mobile_app', 'application mobile'],
+             ['zha', 'Zigbee (ZHA)'],
+             ['mqtt', 'MQTT'],
+             ['esphome', 'ESPHome'],
+             ['matter', 'Matter'],
+           ] %}
+        {% set ns = namespace(s = '') %}
+        {% for c in connues if ns.s == '' and entite in integration_entities(c[0]) %}{% set ns.s = c[1] %}{% endfor %}
+        {{ ns.s if ns.s else 'source inconnue' }}
+  # Laisser à l'intégration le temps de publier l'état (IP, MAC, nom d'hôte).
+  - delay: "00:00:10"
+  - variables:
+      message: >-
+        {% set ns = namespace(l = []) %}
+        {% set nom = state_attr(entite, 'friendly_name') or device_attr(entite, 'name') %}
+        {% set ns.l = ns.l + [(nom ~ ' : ' if nom else '') ~ entite] %}
+        {% set ns.l = ns.l + ['Source : ' ~ source] %}
+        {% for a, libelle in [['ip', 'IP'], ['mac', 'MAC'], ['host_name', 'Nom d\'hôte']] %}
+          {% if state_attr(entite, a) %}{% set ns.l = ns.l + [libelle ~ ' : ' ~ state_attr(entite, a)] %}{% endif %}
+        {% endfor %}
+        {% if device_attr(entite, 'manufacturer') %}
+          {% set ns.l = ns.l + ['Fabricant : ' ~ device_attr(entite, 'manufacturer')] %}
+        {% endif %}
+        {{ ns.l | join('\n') }}
+  - repeat:
+      for_each: "{{ notifier }}"
+      sequence:
+        - action: notify.send_message
+          continue_on_error: true
+          target:
+            entity_id: "{{ repeat.item }}"
+          data:
+            title: "{{ titre }}"
+            message: "{{ message }}"
+  - if:
+      - condition: template
+        value_template: "{{ persistante }}"
+    then:
+      - action: persistent_notification.create
+        data:
+          notification_id: "velarys_nouvel_appareil_{{ entite | slugify }}"
+          title: "{{ titre }}"
+          message: "{{ message }}"
+  # En dernier : sans Spook, l'action n'existe pas et l'automatisation s'arrête là,
+  # après avoir prévenu.
+  - if:
+      - condition: template
+        value_template: "{{ activer_entite }}"
+    then:
+      - action: homeassistant.enable_entity
+        data:
+          entity_id: "{{ entite }}"
